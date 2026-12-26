@@ -19,7 +19,7 @@ import path from 'path';
 
 import { test, expect } from './fixtures';
 
-const { prepareHarArgs } = require('../har');
+const { prepareHarArgs, redactHarFile } = require('../har');
 
 function readHar(harPath: string) {
   return JSON.parse(fs.readFileSync(harPath, 'utf-8')).log;
@@ -100,4 +100,25 @@ test('prepareHarArgs keeps run-mcp-server when it is an option value', async ({}
 
 test('prepareHarArgs rejects run ids that are not path-safe', async ({}, testInfo) => {
   expect(() => prepareHarArgs(['--run-id', '../escape', '--save-har-path', testInfo.outputPath('y')], {})).toThrow(/--run-id/);
+});
+
+test('redactHarFile scrubs --redact-url-params values from the HAR', async ({}, testInfo) => {
+  const harPath = testInfo.outputPath('recording.har');
+  fs.mkdirSync(path.dirname(harPath), { recursive: true });
+  fs.writeFileSync(harPath, JSON.stringify({ log: { entries: [{
+    request: {
+      url: 'http://example.com/api?api_key=CANARY&keep=1#access_token=CANARY2',
+      queryString: [{ name: 'api_key', value: 'CANARY' }, { name: 'keep', value: '1' }],
+      headers: [],
+    },
+    response: {
+      redirectURL: 'http://example.com/next?api_key=CANARY',
+      headers: [{ name: 'Location', value: 'http://example.com/next?api_key=CANARY' }],
+    },
+  }] } }));
+  redactHarFile(harPath, ['api_key', 'access_token']);
+  const text = fs.readFileSync(harPath, 'utf-8');
+  expect(text).not.toContain('CANARY');
+  expect(text).toContain('keep=1');
+  expect(text).toContain('api_key=<redacted>');
 });
