@@ -119,7 +119,44 @@ function prepareHarArgs(rawArgs, env = process.env, optionTakesValue = () => fal
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
   args.push('--config', configPath);
 
-  return { args, harPath: config.browser.contextOptions.recordHar.path, configDir };
+  const redactArg = args.find(arg => arg.startsWith('--redact-url-params='))
+    ?.slice('--redact-url-params='.length)
+    ?? (args.includes('--redact-url-params') ? args[args.indexOf('--redact-url-params') + 1] : undefined)
+    ?? env.PLAYWRIGHT_MCP_REDACT_URL_PARAMS;
+  const redactUrlParams = redactArg ? redactArg.split(',').map(name => name.trim()).filter(Boolean) : [];
+
+  return { args, harPath: config.browser.contextOptions.recordHar.path, configDir, redactUrlParams };
 }
 
-module.exports = { prepareHarArgs, defaultHarBaseDir };
+function redactUrl(url, names) {
+  return url.replace(/([?&#][^=&#]+)=([^&#]*)/g, (match, key, value) =>
+    names.has(decodeURIComponent(key.slice(1))) ? `${key}=<redacted>` : match);
+}
+
+// Playwright writes the HAR below the MCP response redaction layer, so scrub
+// --redact-url-params values from the file once the context has closed.
+function redactHarFile(harPath, names) {
+  if (!names.length || !fs.existsSync(harPath))
+    return;
+  const nameSet = new Set(names);
+  const har = JSON.parse(fs.readFileSync(harPath, 'utf-8'));
+  for (const entry of har.log?.entries || []) {
+    if (entry.request?.url)
+      entry.request.url = redactUrl(entry.request.url, nameSet);
+    for (const param of entry.request?.queryString || []) {
+      if (nameSet.has(param.name))
+        param.value = '<redacted>';
+    }
+    if (entry.response?.redirectURL)
+      entry.response.redirectURL = redactUrl(entry.response.redirectURL, nameSet);
+    for (const headers of [entry.request?.headers, entry.response?.headers]) {
+      for (const header of headers || []) {
+        if (header.name.toLowerCase() === 'location')
+          header.value = redactUrl(header.value, nameSet);
+      }
+    }
+  }
+  fs.writeFileSync(harPath, JSON.stringify(har, null, 2));
+}
+
+module.exports = { prepareHarArgs, defaultHarBaseDir, redactHarFile };

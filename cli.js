@@ -18,7 +18,7 @@
 const fs = require('fs');
 const { program } = require('playwright-core/lib/utilsBundle');
 const { tools, libCli } = require('playwright-core/lib/coreBundle');
-const { prepareHarArgs } = require('./har');
+const { prepareHarArgs, redactHarFile } = require('./har');
 
 if (process.argv[2] === 'install-browser') {
   const argv = process.argv.map(arg => arg === 'install-browser' ? 'install' : arg);
@@ -40,9 +40,9 @@ const wantsInfo = userArgs.some(arg => ['--help', '-h', '--version', '-V'].inclu
 let argv = process.argv;
 if (!wantsInfo) {
   try {
-    const { args, harPath, configDir } = prepareHarArgs(userArgs, process.env, optionTakesValue);
+    const { args, harPath, configDir, redactUrlParams } = prepareHarArgs(userArgs, process.env, optionTakesValue);
     argv = [...process.argv.slice(0, 2), ...args];
-    process.on('exit', () => fs.rmSync(configDir, { recursive: true, force: true }));
+    process.on('exit', () => { redactHarFile(harPath, redactUrlParams); fs.rmSync(configDir, { recursive: true, force: true }); });
     // eslint-disable-next-line no-console
     console.error(`HAR recording enabled. HAR file will be saved to: ${harPath}`);
   } catch (error) {
