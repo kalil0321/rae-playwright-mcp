@@ -19,7 +19,7 @@ import path from 'path';
 
 import { test, expect } from './fixtures';
 
-const { prepareHarArgs } = require('../har');
+const { prepareHarArgs, redactHar } = require('../har');
 
 function readHar(harPath: string) {
   return JSON.parse(fs.readFileSync(harPath, 'utf-8')).log;
@@ -100,4 +100,99 @@ test('prepareHarArgs keeps run-mcp-server when it is an option value', async ({}
 
 test('prepareHarArgs rejects run ids that are not path-safe', async ({}, testInfo) => {
   expect(() => prepareHarArgs(['--run-id', '../escape', '--save-har-path', testInfo.outputPath('y')], {})).toThrow(/--run-id/);
+});
+
+test('redactHar replaces configured secret values in URLs, query parameters, headers and bodies', async ({}, testInfo) => {
+  const harPath = testInfo.outputPath('redacted.har');
+  fs.writeFileSync(harPath, JSON.stringify({ log: { entries: [{
+    request: {
+      url: 'https://api.example.com/items?api_key=SECRETVALUE&lang=en',
+      headers: [{ name: 'Authorization', value: 'Bearer SECRETVALUE' }],
+      queryString: [{ name: 'api_key', value: 'SECRETVALUE' }, { name: 'lang', value: 'en' }],
+    },
+    response: { content: { text: '{"api_key":"SECRETVALUE","lang":"en"}' } },
+  }] } }));
+  expect(redactHar(harPath, { api_key: 'SECRETVALUE' })).toBe(true);
+  const text = fs.readFileSync(harPath, 'utf-8');
+  expect(text).not.toContain('SECRETVALUE');
+  expect(text).toContain('api_key=<secret>api_key</secret>');
+  const entry = JSON.parse(text).log.entries[0];
+  expect(entry.request.queryString[0].value).toBe('<secret>api_key</secret>');
+  expect(entry.request.queryString[1].value).toBe('en');
+  expect(entry.request.headers[0].value).toBe('Bearer <secret>api_key</secret>');
+  expect(entry.response.content.text).toBe('{"api_key":"<secret>api_key</secret>","lang":"en"}');
+});
+
+test('redactHar redacts a response body kept in a file beside the HAR', async ({}, testInfo) => {
+  const harPath = testInfo.outputPath('attached.har');
+  const bodyPath = path.join(path.dirname(harPath), 'body.json');
+  fs.writeFileSync(bodyPath, '{"api_key":"SECRETVALUE","lang":"en"}');
+  fs.writeFileSync(harPath, JSON.stringify({ log: { entries: [{ request: { url: 'https://api.example.com/x' }, response: { content: { size: 38, _file: 'body.json' } } }] } }));
+  expect(redactHar(harPath, { api_key: 'SECRETVALUE' })).toBe(true);
+  expect(fs.readFileSync(bodyPath, 'utf-8')).toBe('{"api_key":"<secret>api_key</secret>","lang":"en"}');
+});
+
+test('redactHar keeps a HAR readable and untouched when it has nothing to redact', async ({}, testInfo) => {
+  const missing = testInfo.outputPath('missing.har');
+  expect(redactHar(missing, { api_key: 'SECRETVALUE' })).toBe(false);
+  expect(fs.existsSync(missing)).toBe(false);
+
+  const noSecrets = testInfo.outputPath('plain.har');
+  fs.writeFileSync(noSecrets, '{"log":{"entries":[]}}');
+  expect(redactHar(noSecrets, {})).toBe(false);
+  expect(fs.readFileSync(noSecrets, 'utf-8')).toBe('{"log":{"entries":[]}}');
+
+  // A secret that reads as JSON syntax would break the file; it is left whole and readable.
+  const quoted = testInfo.outputPath('quoted.har');
+  fs.writeFileSync(quoted, '{"a":"b"}');
+  expect(redactHar(quoted, { q: '"' })).toBe(false);
+  expect(fs.readFileSync(quoted, 'utf-8')).toBe('{"a":"b"}');
+});
+
+test('prepareHarArgs keeps --secrets for upstream and collects the same values for HAR redaction', async ({}, testInfo) => {
+  const secretsFile = testInfo.outputPath('secrets.env');
+  fs.writeFileSync(secretsFile, '# kept out of the HAR\nexport api_key="SEC ret"\ntoken=\'abc\'\n');
+  const { args, configDir, secrets } = prepareHarArgs(['--run-id', 'r', '--save-har-path', testInfo.outputPath('s'), '--secrets', secretsFile, '--headless'], {});
+  expect(secrets).toEqual({ api_key: 'SEC ret', token: 'abc' });
+  expect(args).toContain('--secrets');
+  expect(args).toContain(secretsFile);
+  fs.rmSync(configDir, { recursive: true });
+});
+
+test('prepareHarArgs collects secrets from the environment file and the user config', async ({}, testInfo) => {
+  const envFile = testInfo.outputPath('env-secrets.env');
+  fs.writeFileSync(envFile, 'api_key=from-env-file\n');
+  const fromEnv = prepareHarArgs(['--save-har-path', testInfo.outputPath('e')], { PLAYWRIGHT_MCP_SECRETS_FILE: envFile });
+  expect(fromEnv.secrets).toEqual({ api_key: 'from-env-file' });
+  fs.rmSync(fromEnv.configDir, { recursive: true });
+
+  const userConfig = testInfo.outputPath('cfg.json');
+  fs.writeFileSync(userConfig, JSON.stringify({ secrets: { token: 'from-config' } }));
+  const fromConfig = prepareHarArgs(['--config', userConfig, '--save-har-path', testInfo.outputPath('c')], {});
+  expect(fromConfig.secrets).toEqual({ token: 'from-config' });
+  fs.rmSync(fromConfig.configDir, { recursive: true });
+});
+
+test('recording.har is redacted as soon as the run writes it', async ({ startClient, server }, testInfo) => {
+  const harBase = testInfo.outputPath('secret-runs');
+  const secretsFile = testInfo.outputPath('run-secrets.env');
+  fs.writeFileSync(secretsFile, 'api_key=TOPSECRETVALUE\n');
+  const pathWithSecret = `/echo?api_key=TOPSECRETVALUE`;
+  server.route(pathWithSecret, (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ api_key: 'TOPSECRETVALUE', lang: 'en' }));
+  });
+  const { client } = await startClient({ args: ['run-mcp-server', '--run-id', 'sec1', '--save-har-path', harBase, '--secrets', secretsFile, '--no-sandbox'] });
+  await client.callTool({ name: 'browser_navigate', arguments: { url: server.PREFIX + pathWithSecret.slice(1) } });
+  await client.callTool({ name: 'browser_close', arguments: {} });
+
+  const harPath = path.join(harBase, 'sec1', 'recording.har');
+  await expect.poll(() => fs.existsSync(harPath) && !fs.readFileSync(harPath, 'utf-8').includes('TOPSECRETVALUE'), { timeout: 15000 }).toBe(true);
+  const text = fs.readFileSync(harPath, 'utf-8');
+  expect(text).toContain('<secret>api_key</secret>');
+  const entry = JSON.parse(text).log.entries[0];
+  expect(entry.request.url).toContain('api_key=<secret>api_key</secret>');
+  // `content: "attach"` keeps the response body in a file beside the HAR; that is redacted too.
+  const attachment = path.join(path.dirname(harPath), entry.response.content._file);
+  await expect.poll(() => fs.existsSync(attachment) ? fs.readFileSync(attachment, 'utf-8') : '', { timeout: 15000 }).toBe('{"api_key":"<secret>api_key</secret>","lang":"en"}');
 });

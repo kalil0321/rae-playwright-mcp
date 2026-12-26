@@ -18,7 +18,7 @@
 const fs = require('fs');
 const { program } = require('playwright-core/lib/utilsBundle');
 const { tools, libCli } = require('playwright-core/lib/coreBundle');
-const { prepareHarArgs } = require('./har');
+const { prepareHarArgs, redactHar, watchHarRedaction } = require('./har');
 
 if (process.argv[2] === 'install-browser') {
   const argv = process.argv.map(arg => arg === 'install-browser' ? 'install' : arg);
@@ -38,11 +38,19 @@ const userArgs = process.argv.slice(2);
 const wantsInfo = userArgs.some(arg => ['--help', '-h', '--version', '-V'].includes(arg));
 
 let argv = process.argv;
+let redaction = { run: () => {}, close: () => {} };
 if (!wantsInfo) {
   try {
-    const { args, harPath, configDir } = prepareHarArgs(userArgs, process.env, optionTakesValue);
+    const { args, harPath, configDir, secrets } = prepareHarArgs(userArgs, process.env, optionTakesValue);
     argv = [...process.argv.slice(0, 2), ...args];
-    process.on('exit', () => fs.rmSync(configDir, { recursive: true, force: true }));
+    // recording.har keeps raw values (URLs, query parameters, headers) that the tool
+    // responses redact; rewrite the file the same way as soon as Playwright writes it.
+    redaction = watchHarRedaction(harPath, secrets);
+    process.on('exit', () => {
+      redaction.close();
+      redaction.run();
+      fs.rmSync(configDir, { recursive: true, force: true });
+    });
     // eslint-disable-next-line no-console
     console.error(`HAR recording enabled. HAR file will be saved to: ${harPath}`);
   } catch (error) {
