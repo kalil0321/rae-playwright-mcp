@@ -122,4 +122,81 @@ function prepareHarArgs(rawArgs, env = process.env, optionTakesValue = () => fal
   return { args, harPath: config.browser.contextOptions.recordHar.path, configDir };
 }
 
-module.exports = { prepareHarArgs, defaultHarBaseDir };
+const REDACTED = '<redacted>';
+
+function escapeRegExp(string) {
+  return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Reads the parameter names to redact from the `--redact-url-params` flag or the
+// `PLAYWRIGHT_MCP_REDACT_URL_PARAMS` environment variable. Non-destructive: the
+// flag is left in `args` so upstream Playwright MCP still redacts MCP responses.
+function readRedactParams(args, env) {
+  const collect = value => value.split(',').map(part => part.trim()).filter(Boolean);
+  let params = [];
+  const envValue = env && env.PLAYWRIGHT_MCP_REDACT_URL_PARAMS;
+  if (envValue) params = params.concat(collect(envValue));
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--redact-url-params') {
+      const value = args[i + 1];
+      if (value && !value.startsWith('--'))
+        params = params.concat(collect(value));
+    } else if (args[i].startsWith('--redact-url-params=')) {
+      params = params.concat(collect(args[i].slice('--redact-url-params='.length)));
+    }
+  }
+  return [...new Set(params)];
+}
+
+// Redacts the values of the named query parameters in a written HAR file so secrets
+// flagged with --redact-url-params do not land in recording.har in plaintext. Covers
+// request.url, request.queryString, response.redirectURL and Location headers.
+function scrubHar(harPath, redactParamNames) {
+  if (!harPath || !redactParamNames || redactParamNames.length === 0)
+    return;
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(harPath, 'utf-8'));
+  } catch {
+    return;
+  }
+  if (!data || !data.log || !Array.isArray(data.log.entries))
+    return;
+  const patterns = redactParamNames.map(name => {
+    const re = new RegExp(`([?&])(${escapeRegExp(name)})=([^&#]*)`, 'g');
+    return { re };
+  });
+  function scrubUrl(url) {
+    if (typeof url !== 'string') return url;
+    let result = url;
+    for (const { re } of patterns)
+      result = result.replace(re, '$1$2=' + REDACTED);
+    return result;
+  }
+  for (const entry of data.log.entries) {
+    const request = entry.request;
+    if (request) {
+      if (typeof request.url === 'string') request.url = scrubUrl(request.url);
+      if (Array.isArray(request.queryString)) {
+        for (const query of request.queryString) {
+          if (query && redactParamNames.includes(query.name))
+            query.value = REDACTED;
+        }
+      }
+    }
+    const response = entry.response;
+    if (response) {
+      if (typeof response.redirectURL === 'string')
+        response.redirectURL = scrubUrl(response.redirectURL);
+      if (Array.isArray(response.headers)) {
+        for (const header of response.headers) {
+          if (header && header.name === 'Location' && typeof header.value === 'string')
+            header.value = scrubUrl(header.value);
+        }
+      }
+    }
+  }
+  fs.writeFileSync(harPath, JSON.stringify(data, null, 2));
+}
+
+module.exports = { prepareHarArgs, defaultHarBaseDir, readRedactParams, scrubHar };

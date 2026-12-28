@@ -18,7 +18,7 @@
 const fs = require('fs');
 const { program } = require('playwright-core/lib/utilsBundle');
 const { tools, libCli } = require('playwright-core/lib/coreBundle');
-const { prepareHarArgs } = require('./har');
+const { prepareHarArgs, readRedactParams, scrubHar } = require('./har');
 
 if (process.argv[2] === 'install-browser') {
   const argv = process.argv.map(arg => arg === 'install-browser' ? 'install' : arg);
@@ -38,9 +38,11 @@ const userArgs = process.argv.slice(2);
 const wantsInfo = userArgs.some(arg => ['--help', '-h', '--version', '-V'].includes(arg));
 
 let argv = process.argv;
+let harPath;
 if (!wantsInfo) {
   try {
-    const { args, harPath, configDir } = prepareHarArgs(userArgs, process.env, optionTakesValue);
+    const { args, harPath: resolvedHarPath, configDir } = prepareHarArgs(userArgs, process.env, optionTakesValue);
+    harPath = resolvedHarPath;
     argv = [...process.argv.slice(0, 2), ...args];
     process.on('exit', () => fs.rmSync(configDir, { recursive: true, force: true }));
     // eslint-disable-next-line no-console
@@ -52,4 +54,11 @@ if (!wantsInfo) {
   }
 }
 
-void program.parseAsync(argv);
+// Playwright writes recording.har when the browser context closes, i.e. once the MCP
+// server run finishes. Scrub redacted parameters from it so secrets flagged with
+// --redact-url-params are not stored in plaintext on disk.
+void program.parseAsync(argv).then(() => {
+  const redactParams = readRedactParams(userArgs, process.env);
+  if (redactParams.length && harPath)
+    scrubHar(harPath, redactParams);
+});
