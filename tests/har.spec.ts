@@ -19,7 +19,7 @@ import path from 'path';
 
 import { test, expect } from './fixtures';
 
-const { prepareHarArgs } = require('../har');
+const { prepareHarArgs, scrubHarFile } = require('../har');
 
 function readHar(harPath: string) {
   return JSON.parse(fs.readFileSync(harPath, 'utf-8')).log;
@@ -100,4 +100,55 @@ test('prepareHarArgs keeps run-mcp-server when it is an option value', async ({}
 
 test('prepareHarArgs rejects run ids that are not path-safe', async ({}, testInfo) => {
   expect(() => prepareHarArgs(['--run-id', '../escape', '--save-har-path', testInfo.outputPath('y')], {})).toThrow(/--run-id/);
+});
+
+test('prepareHarArgs collects redact-url-params from args, env and config', async ({}, testInfo) => {
+  const base = testInfo.outputPath('redact');
+  const fromArgs = prepareHarArgs(['--save-har-path', base, '--redact-url-params', 'access_token,code', '--redact-url-params=state'], {});
+  expect(fromArgs.redactUrlParams).toEqual(['access_token', 'code', 'state']);
+  expect(fromArgs.args).toContain('--redact-url-params');
+  const fromEnv = prepareHarArgs(['--save-har-path', base], { PLAYWRIGHT_MCP_REDACT_URL_PARAMS: 'access_token, code' });
+  expect(fromEnv.redactUrlParams).toEqual(['access_token', 'code']);
+  const userConfig = testInfo.outputPath('redact.json');
+  fs.writeFileSync(userConfig, JSON.stringify({ redactUrlParams: ['access_token'] }));
+  const fromConfig = prepareHarArgs(['--config', userConfig, '--save-har-path', base], {});
+  expect(fromConfig.redactUrlParams).toEqual(['access_token']);
+  for (const result of [fromArgs, fromEnv, fromConfig])
+    fs.rmSync(result.configDir, { recursive: true });
+});
+
+test('scrubHarFile redacts named params everywhere in the HAR', async ({}, testInfo) => {
+  const harPath = testInfo.outputPath('recording.har');
+  fs.mkdirSync(path.dirname(harPath), { recursive: true });
+  fs.writeFileSync(harPath, JSON.stringify({ log: { entries: [{
+    request: {
+      url: 'https://example.com/cb?access_token=secret&keep=1#code=abc&keep=2',
+      queryString: [{ name: 'access_token', value: 'secret' }, { name: 'keep', value: '1' }],
+      headers: [{ name: 'Location', value: '/next?code=abc' }],
+    },
+    response: {
+      redirectURL: 'https://example.com/next?access_token=secret',
+      headers: [{ name: 'location', value: 'https://example.com/next#access_token=secret' }, { name: 'x-keep', value: 'access_token=secret' }],
+    },
+  }] } }));
+  expect(scrubHarFile(harPath, ['access_token', 'code'])).toBe(true);
+  const entry = readHar(harPath).entries[0];
+  expect(entry.request.url).toBe('https://example.com/cb?access_token=<redacted>&keep=1#code=<redacted>&keep=2');
+  expect(entry.request.queryString).toEqual([{ name: 'access_token', value: '<redacted>' }, { name: 'keep', value: '1' }]);
+  expect(entry.request.headers[0].value).toBe('/next?code=<redacted>');
+  expect(entry.response.redirectURL).toBe('https://example.com/next?access_token=<redacted>');
+  expect(entry.response.headers[0].value).toBe('https://example.com/next#access_token=<redacted>');
+  expect(entry.response.headers[1].value).toBe('access_token=secret');
+  expect(fs.readFileSync(harPath, 'utf-8')).not.toContain('secret&');
+  expect(scrubHarFile(harPath, ['access_token', 'code'])).toBe(false);
+});
+
+test('scrubHarFile leaves missing and corrupt HAR files alone', async ({}, testInfo) => {
+  expect(scrubHarFile(testInfo.outputPath('missing.har'), ['access_token'])).toBe(false);
+  const corrupt = testInfo.outputPath('corrupt.har');
+  fs.mkdirSync(path.dirname(corrupt), { recursive: true });
+  fs.writeFileSync(corrupt, 'not json');
+  expect(scrubHarFile(corrupt, ['access_token'])).toBe(false);
+  expect(fs.readFileSync(corrupt, 'utf-8')).toBe('not json');
+  expect(scrubHarFile(corrupt, [])).toBe(false);
 });
