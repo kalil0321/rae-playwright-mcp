@@ -16,10 +16,11 @@
 
 import fs from 'fs';
 import path from 'path';
+import assert from 'assert';
 
 import { test, expect } from './fixtures';
 
-const { prepareHarArgs } = require('../har');
+const { prepareHarArgs, scrubHar } = require('../har');
 
 function readHar(harPath: string) {
   return JSON.parse(fs.readFileSync(harPath, 'utf-8')).log;
@@ -100,4 +101,27 @@ test('prepareHarArgs keeps run-mcp-server when it is an option value', async ({}
 
 test('prepareHarArgs rejects run ids that are not path-safe', async ({}, testInfo) => {
   expect(() => prepareHarArgs(['--run-id', '../escape', '--save-har-path', testInfo.outputPath('y')], {})).toThrow(/--run-id/);
+});
+
+test('scrubHar redacts named query parameters from the written HAR', async ({}, testInfo) => {
+  const harPath = path.join(testInfo.outputPath('scrub'), 'recording.har');
+  fs.mkdirSync(path.dirname(harPath), { recursive: true });
+  fs.writeFileSync(harPath, JSON.stringify({
+    log: {
+      version: '1.2',
+      entries: [
+        {
+          request: { url: 'http://127.0.0.1/api/items?api_key=CANARY_KEY_5566&foo=bar', queryString: [{ name: 'api_key', value: 'CANARY_KEY_5566' }, { name: 'foo', value: 'bar' }] },
+          response: { redirectURL: 'http://x/login?access_token=TOK123', headers: [{ name: 'Location', value: 'http://x/login?api_key=CANARY_KEY_5566' }] },
+        },
+      ],
+    },
+  }, null, 2));
+  scrubHar(harPath, ['api_key', 'access_token']);
+  const entries = readHar(harPath).entries;
+  assert.strictEqual(entries[0].request.url, 'http://127.0.0.1/api/items?api_key=<redacted>&foo=bar');
+  assert.strictEqual(entries[0].request.queryString[0].value, '<redacted>');
+  assert.strictEqual(entries[0].request.queryString[1].value, 'bar');
+  assert.strictEqual(entries[0].response.redirectURL, 'http://x/login?access_token=<redacted>');
+  assert.strictEqual(entries[0].response.headers[0].value, 'http://x/login?api_key=<redacted>');
 });
